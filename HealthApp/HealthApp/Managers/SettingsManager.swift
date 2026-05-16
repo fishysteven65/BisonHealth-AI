@@ -71,13 +71,15 @@ enum AIProvider: String, CaseIterable {
     case bedrock = "bedrock"
     case openAICompatible = "openai_compatible"
     case onDeviceLLM = "on_device_llm"
+    case llamaCpp = "llama_cpp"
 
     var displayName: String {
         switch self {
         case .ollama: return "Ollama"
         case .bedrock: return "AWS Bedrock"
         case .openAICompatible: return "OpenAI Compatible"
-        case .onDeviceLLM: return "On-Device LLM"
+        case .onDeviceLLM: return "On-Device LLM (MLX)"
+        case .llamaCpp: return "On-Device LLM (llama.cpp)"
         }
     }
 
@@ -90,7 +92,9 @@ enum AIProvider: String, CaseIterable {
         case .openAICompatible:
             return "OpenAI-compatible servers (LiteLLM, LocalAI, vLLM, etc.)"
         case .onDeviceLLM:
-            return "On-device AI using downloaded models (no internet required)"
+            return "Apple MLX on-device inference. No internet required."
+        case .llamaCpp:
+            return "llama.cpp on-device inference with GGUF models. No internet required."
         }
     }
 }
@@ -222,6 +226,7 @@ class SettingsManager: ObservableObject {
     private var doclingClient: DoclingClient?
     private var openAICompatibleClient: OpenAICompatibleClient?
     private var mlxOnDeviceClient: MLXOnDeviceClient?
+    private var llamaCppClient: LlamaCppClient?
 
     // iCloud backup manager
     @Published var backupManager: iCloudBackupManager?
@@ -409,6 +414,8 @@ class SettingsManager: ObservableObject {
             return getOpenAICompatibleClient()
         case .onDeviceLLM:
             return getMLXOnDeviceClient()
+        case .llamaCpp:
+            return getLlamaCppClient()
         }
     }
 
@@ -470,12 +477,20 @@ class SettingsManager: ObservableObject {
         return mlxOnDeviceClient!
     }
 
+    func getLlamaCppClient() -> LlamaCppClient {
+        if llamaCppClient == nil {
+            llamaCppClient = LlamaCppClient()
+        }
+        return llamaCppClient!
+    }
+
     // Force recreation of clients when configuration changes
     func invalidateClients() {
         ollamaClient = nil
         doclingClient = nil
         openAICompatibleClient = nil
         mlxOnDeviceClient = nil
+        llamaCppClient = nil
     }
 
     func invalidateOpenAICompatibleClient() {
@@ -519,16 +534,54 @@ class SettingsManager: ObservableObject {
         }
     }
 
+    /// Preloads the llama.cpp on-device model in the background if it's the selected
+    /// provider, enabled, and a model is downloaded.
+    func preloadLlamaCppIfNeeded() {
+        guard modelPreferences.aiProvider == .llamaCpp else {
+            AppLog.shared.settings("llama.cpp not selected, skipping preload")
+            return
+        }
+        guard LlamaCppModelInfo.isEnabled else {
+            AppLog.shared.settings("llama.cpp not enabled, skipping preload")
+            return
+        }
+        let selectedModel = LlamaCppModelInfo.selectedModel
+        guard selectedModel.isDownloaded else {
+            AppLog.shared.settings("No llama.cpp model downloaded, skipping preload")
+            return
+        }
+
+        AppLog.shared.settings("Preloading llama.cpp model: \(selectedModel.displayName)")
+
+        Task {
+            do {
+                let client = getLlamaCppClient()
+                try await client.loadModel(systemPrompt: nil)
+                AppLog.shared.settings("llama.cpp model preloaded successfully")
+            } catch {
+                AppLog.shared.settings("Failed to preload llama.cpp model: \(error.localizedDescription)")
+            }
+        }
+    }
+
     // MARK: - App Lifecycle
 
     func suspendOnDeviceLLMForBackground() async {
-        guard let mlxOnDeviceClient = mlxOnDeviceClient else { return }
-        await mlxOnDeviceClient.suspendForBackground()
+        if let mlxOnDeviceClient {
+            await mlxOnDeviceClient.suspendForBackground()
+        }
+        if let llamaCppClient {
+            await llamaCppClient.suspendForBackground()
+        }
     }
 
     func resumeOnDeviceLLMAfterForeground() async {
-        guard let mlxOnDeviceClient = mlxOnDeviceClient else { return }
-        await mlxOnDeviceClient.resumeAfterForeground()
+        if let mlxOnDeviceClient {
+            await mlxOnDeviceClient.resumeAfterForeground()
+        }
+        if let llamaCppClient {
+            await llamaCppClient.resumeAfterForeground()
+        }
     }
 
     // MARK: - Validation

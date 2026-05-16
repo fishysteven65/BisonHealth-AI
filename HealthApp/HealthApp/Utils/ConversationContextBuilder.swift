@@ -18,6 +18,11 @@ enum AIProviderContextLimits {
         MLXModelInfo.configuredContextSize
     }
 
+    /// On-device LLM (llama.cpp) - capped by device RAM (8k or 16k)
+    static var llamaCpp: Int {
+        LlamaCppDeviceCapabilities.contextSize
+    }
+
     /// Ollama - configurable, uses SettingsManager value (default 16k)
     static var ollama: Int {
         SettingsManager.shared.modelPreferences.contextSizeLimit
@@ -42,6 +47,8 @@ enum AIProviderContextLimits {
             return bedrock
         case .onDeviceLLM:
             return onDeviceLLM
+        case .llamaCpp:
+            return llamaCpp
         }
     }
 }

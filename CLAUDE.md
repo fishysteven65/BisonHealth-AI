@@ -8,7 +8,7 @@
 - **Language**: Swift 5.9+ with SwiftUI
 - **Architecture**: MVVM with protocol-oriented design
 - **Database**: SQLite with CryptoKit encryption (current version: 6)
-- **AI Providers**: Ollama (local), AWS Bedrock (cloud), OpenAI-compatible
+- **AI Providers**: Ollama (local), AWS Bedrock (cloud), OpenAI-compatible, MLX on-device, llama.cpp on-device
 - **Document Processing**: Docling OCR service
 - **Privacy**: Local-first, optional encrypted iCloud backup
 
@@ -19,21 +19,25 @@
 ```
 BisonHealth-AI/
 ├── HealthApp/                    # Main iOS application
-│   ├── HealthApp/                # App source (113 Swift files)
-│   │   ├── Models/               # 10 files - Data models
-│   │   ├── Views/                # 54 files - SwiftUI views
-│   │   ├── Managers/             # 10 files - Business logic (ViewModels)
-│   │   ├── Services/             # 10 files - External integrations
-│   │   ├── Database/             # 7 files - SQLite + encryption
-│   │   ├── Networking/           # 3 files - Network layer
-│   │   ├── Utils/                # 14 files - Utilities
-│   │   └── ViewModels/           # 1 file
-│   ├── HealthAppTests/           # 13 unit test files
-│   ├── HealthAppUITests/         # 6 UI test files
+│   ├── HealthApp/                # App source
+│   │   ├── Models/               # Data models
+│   │   ├── Views/                # SwiftUI views
+│   │   ├── Managers/             # Business logic (ViewModels)
+│   │   ├── Services/             # External integrations
+│   │   ├── Database/             # SQLite + encryption
+│   │   ├── Networking/           # Network layer
+│   │   ├── Utils/                # Utilities
+│   │   ├── MLXOnDeviceLLM/       # Apple MLX on-device provider
+│   │   ├── LlamaCppOnDevice/     # llama.cpp on-device provider
+│   │   └── ViewModels/
+│   ├── HealthAppTests/           # Unit test files
+│   ├── HealthAppUITests/         # UI test files
 │   └── HealthApp.xcodeproj/      # Xcode project
+├── Frameworks/                   # llama.xcframework lives here (gitignored)
+│   └── README-LLAMA-SETUP.md     # Setup instructions for llama.cpp
 ├── .github/workflows/            # CI/CD (Gemini & Claude agents)
 ├── .claude/                      # Claude AI configuration
-└── *.md                          # 17+ documentation files
+└── *.md                          # Documentation files
 ```
 
 ---
@@ -273,8 +277,29 @@ enum BloodTestCategory: String, Codable {
 | `OllamaClient` | Local AI chat | `localhost:11434` |
 | `BedrockClient` | AWS Bedrock AI | AWS region-based |
 | `OpenAICompatibleClient` | OpenAI-compatible servers | User-configured |
+| `MLXOnDeviceClient` | Apple MLX on-device LLM | Device-local |
+| `LlamaCppClient` | llama.cpp on-device LLM (GGUF) | Device-local |
 | `DoclingClient` | Document OCR | `localhost:5001` |
 | `MedicalDocumentExtractor` | Medical data extraction | N/A (local) |
+
+### On-Device LLM Providers
+
+Two on-device providers ship in parallel — pick one in Settings → AI Provider:
+
+**MLX (`MLXOnDeviceLLM/`)** — Apple's MLX framework
+- Models: HuggingFace `mlx-community` repos (downloaded at runtime)
+- Streaming via `MLXLMCommon.ChatSession`
+- VLM support for image inputs
+- Disabled on the iOS Simulator (no Metal x86_64 kernels)
+- Entry point: `MLXOnDeviceClient.swift`
+
+**llama.cpp (`LlamaCppOnDevice/`)** — wraps the pre-built `llama.xcframework`
+- Models: GGUF files from HuggingFace (downloaded at runtime, stored in Application Support, excluded from iCloud backup)
+- Streaming via a custom token loop on `LlamaCppEngine`
+- Single-model catalog to start (Gemma 3n E2B Q4_K_M) — extend `LlamaCppModelInfo.allModels`
+- Framework setup: see [Frameworks/README-LLAMA-SETUP.md](../Frameworks/README-LLAMA-SETUP.md) — must be added to the Xcode target manually
+- Disabled on the iOS Simulator (`#if !targetEnvironment(simulator)` guards)
+- Entry point: `LlamaCppClient.swift` (conforms to `AIProviderInterface`); engine in `LlamaCppEngine.swift`
 
 ### Database (SQLite + Encryption)
 

@@ -146,6 +146,8 @@ class AIChatManager: ObservableObject {
         case .onDeviceLLM:
             // For on-device LLM, check if enabled and a model is downloaded
             isConnected = MLXModelInfo.isEnabled && MLXModelDownloadManager.shared.isModelDownloaded(MLXModelInfo.selectedModel)
+        case .llamaCpp:
+            isConnected = LlamaCppModelInfo.isEnabled && LlamaCppModelInfo.selectedModel.isDownloaded
         }
     }
     
@@ -425,6 +427,8 @@ class AIChatManager: ObservableObject {
                 currentModel = settingsManager.modelPreferences.bedrockModel
             case .onDeviceLLM:
                 currentModel = MLXModelInfo.selectedModel.displayName
+            case .llamaCpp:
+                currentModel = LlamaCppModelInfo.selectedModel.displayName
             }
             let userMessageCount = updatedConversation.messages.filter({ $0.role == .user }).count
             let assistantMessageCount = updatedConversation.messages.filter({ $0.role == .assistant }).count
@@ -645,6 +649,8 @@ class AIChatManager: ObservableObject {
             currentModel = settingsManager.modelPreferences.bedrockModel
         case .onDeviceLLM:
             currentModel = MLXModelInfo.selectedModel.displayName
+        case .llamaCpp:
+            currentModel = LlamaCppModelInfo.selectedModel.displayName
         }
 
         // Get the conversation and its messages BEFORE adding the placeholder
@@ -685,7 +691,7 @@ class AIChatManager: ObservableObject {
         // For normal models: send if context is provided
         let shouldSendSystemPrompt: Bool
         switch settingsManager.modelPreferences.aiProvider {
-        case .onDeviceLLM:
+        case .onDeviceLLM, .llamaCpp:
             // Keep persona consistently active for small on-device models.
             shouldSendSystemPrompt = true
         default:
@@ -923,6 +929,66 @@ class AIChatManager: ObservableObject {
                 content,
                 healthContext: context,
                 conversationHistory: mlxConversationHistory,
+                conversationId: conversationId,
+                systemPrompt: shouldSendSystemPrompt ? selectedDoctor?.compactSystemPrompt : nil,
+                onUpdate: { [weak self] partialContent in
+                    guard let self = self else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        self.updateStreamingMessage(content: partialContent, conversationId: conversationId, messageId: streamingMessageId)
+                    }
+                },
+                onComplete: { [weak self] finalResponse in
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+
+                        let finalMessage = ChatMessage(
+                            id: streamingMessageId,
+                            content: finalResponse.content,
+                            role: .assistant,
+                            metadata: self.stringifyMetadata(finalResponse.metadata),
+                            tokens: finalResponse.tokenCount,
+                            processingTime: finalResponse.responseTime
+                        )
+
+                        do {
+                            try await self.databaseManager.addMessage(to: conversationId, message: finalMessage)
+                            await self.finalizeStreamingMessage(conversationId, messageId: streamingMessageId, finalMessage: finalMessage)
+
+                            if let conversationIndex = self.conversations.firstIndex(where: { $0.id == conversationId }) {
+                                await self.generateTitleIfNeeded(for: self.conversations[conversationIndex])
+                            }
+                        } catch {
+                            self.errorMessage = "Failed to save message: \(error.localizedDescription)"
+                        }
+                    }
+                }
+            )
+
+        case .llamaCpp:
+            let llamaClient = settingsManager.getLlamaCppClient()
+
+            // Conversation history without the in-flight user message or empty placeholders.
+            let llamaConversationHistory: [ChatMessage]
+            if let conversation = conversations.first(where: { $0.id == conversationId }) {
+                let allMessages = conversation.messages
+                if let lastUserMessageIndex = allMessages.lastIndex(where: { $0.role == .user }) {
+                    var withoutCurrent = allMessages
+                    withoutCurrent.remove(at: lastUserMessageIndex)
+                    llamaConversationHistory = withoutCurrent.filter { !$0.content.isEmpty }
+                } else {
+                    llamaConversationHistory = allMessages.filter { !$0.content.isEmpty }
+                }
+            } else {
+                llamaConversationHistory = []
+            }
+
+            AppLog.shared.ai("LlamaCppTurn: conversationId=\(conversationId.uuidString), historyMessages=\(llamaConversationHistory.count), healthContextBytes=\(context.utf8.count)")
+
+            try await llamaClient.sendStreamingChatMessage(
+                content,
+                healthContext: context,
+                conversationHistory: llamaConversationHistory,
                 conversationId: conversationId,
                 systemPrompt: shouldSendSystemPrompt ? selectedDoctor?.compactSystemPrompt : nil,
                 onUpdate: { [weak self] partialContent in

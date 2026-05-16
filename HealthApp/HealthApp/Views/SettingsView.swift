@@ -7,6 +7,7 @@ struct SettingsView: View {
         case awsBedrockSettings
         case openAICompatibleSettings
         case onDeviceLLMSettings
+        case llamaCppSettings
         case doclingRemoteSettings
     }
     @StateObject private var settingsManager = SettingsManager.shared
@@ -177,6 +178,12 @@ struct SettingsView: View {
                 .onAppear {
                     AppLog.shared.ui("Navigated to On-Device LLM Settings")
                 }
+        case .llamaCppSettings:
+            let _ = AppLog.shared.ui("Creating LlamaCppSettingsView", level: .debug)
+            LlamaCppSettingsView()
+                .onAppear {
+                    AppLog.shared.ui("Navigated to llama.cpp Settings")
+                }
         case .doclingRemoteSettings:
             DoclingRemoteSettingsView(settingsManager: settingsManager)
         }
@@ -259,7 +266,7 @@ struct SettingsView: View {
     private var onDeviceLLMCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("On-Device LLM", systemImage: "iphone")
+                Label("On-Device LLM (MLX)", systemImage: "iphone")
                     .font(.headline)
 
                 Spacer()
@@ -271,7 +278,7 @@ struct SettingsView: View {
                 .buttonStyle(.bordered)
             }
 
-            Text("Run AI models directly on your device. No internet required after downloading a model.")
+            Text("Run AI models directly on your device with Apple MLX. No internet required after downloading a model.")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -280,6 +287,50 @@ struct SettingsView: View {
                 let selectedModel = MLXModelInfo.selectedModel
                 HStack {
                     if MLXModelDownloadManager.shared.isModelDownloaded(selectedModel) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(.green)
+                        Text("Ready: \(selectedModel.displayName)")
+                            .font(.caption2)
+                            .foregroundColor(.green)
+                    } else {
+                        Image(systemName: "arrow.down.circle")
+                            .foregroundColor(.orange)
+                        Text("Model not downloaded")
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(.systemGray6))
+        .cornerRadius(10)
+    }
+
+    private var llamaCppCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("On-Device LLM (llama.cpp)", systemImage: "cpu")
+                    .font(.headline)
+
+                Spacer()
+
+                Button("Configure") {
+                    AppLog.shared.ui("llama.cpp Configure button tapped")
+                    selectedRoute = .llamaCppSettings
+                }
+                .buttonStyle(.bordered)
+            }
+
+            Text("Run GGUF-format models on device with llama.cpp. No internet required after downloading a model.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            if LlamaCppModelInfo.isEnabled {
+                let selectedModel = LlamaCppModelInfo.selectedModel
+                HStack {
+                    if selectedModel.isDownloaded {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundColor(.green)
                         Text("Ready: \(selectedModel.displayName)")
@@ -327,6 +378,8 @@ struct SettingsView: View {
                     openAICompatibleCard
                 case .onDeviceLLM:
                     onDeviceLLMCard
+                case .llamaCpp:
+                    llamaCppCard
                 }
             }
             .padding(.vertical, 8)
@@ -381,6 +434,8 @@ struct SettingsView: View {
                     extractionOpenAIModelPicker
                 case .onDeviceLLM:
                     extractionOnDeviceLLMInfo
+                case .llamaCpp:
+                    extractionLlamaCppInfo
                 }
             }
             .padding(.vertical, 8)
@@ -409,6 +464,31 @@ struct SettingsView: View {
             }
 
             Text("On-device extraction uses the same model as chat. Good for privacy-sensitive documents.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+    }
+
+    private var extractionLlamaCppInfo: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("llama.cpp Model")
+                    .foregroundColor(.secondary)
+                Spacer()
+            }
+
+            let selectedModel = LlamaCppModelInfo.selectedModel
+            if selectedModel.isDownloaded {
+                Text("Using: \(selectedModel.displayName)")
+                    .font(.caption)
+                    .foregroundColor(.green)
+            } else {
+                Text("No model downloaded. Configure llama.cpp On-Device in AI Provider settings.")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+            }
+
+            Text("llama.cpp extraction uses the same GGUF model as chat. Fully offline.")
                 .font(.caption2)
                 .foregroundColor(.secondary)
         }

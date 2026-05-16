@@ -52,6 +52,7 @@ class AppState: ObservableObject {
             // Small delay to let the app finish launching
             try? await Task.sleep(for: .seconds(2))
             settingsManager.preloadOnDeviceLLMIfNeeded()
+            settingsManager.preloadLlamaCppIfNeeded()
         }
     }
 

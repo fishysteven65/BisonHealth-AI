@@ -775,6 +775,13 @@ class DocumentProcessor: ObservableObject {
         } catch {
             AppLog.shared.error("Enhanced AI mapping failed, trying fallback with extracted items", error: error, category: .documents)
 
+            // On-device resilient fallback: parse common lab-value lines directly from document text
+            // so users can still review/select values even when AI extraction is unavailable.
+            if let heuristicBloodTest = createHeuristicBloodTestResultFromText(documentText, document: document) {
+                AppLog.shared.documents("Heuristic fallback extracted \(heuristicBloodTest.results.count) lab values from plain text")
+                return heuristicBloodTest
+            }
+
             // Fallback to extracted items if full text analysis fails
             return try await createBloodTestResultFromItems(from: extractedItems, document: document)
         }
@@ -926,6 +933,166 @@ class DocumentProcessor: ObservableObject {
                 "document_filename": document.fileName
             ]
         )
+    }
+
+    // MARK: - Heuristic On-Device Fallback (No AI required)
+    private func createHeuristicBloodTestResultFromText(_ documentText: String, document: MedicalDocument) -> BloodTestResult? {
+        let importGroups = extractImportGroupsHeuristically(from: documentText)
+        guard !importGroups.isEmpty else { return nil }
+
+        // Build draft results from recommended (or first valid) candidates
+        let selectedItems: [BloodTestItem] = importGroups.compactMap { group in
+            let candidate = group.candidates.first { $0.id == group.selectedCandidateId }
+                ?? group.candidates.first(where: { $0.validationStatus == .valid })
+                ?? group.candidates.first
+
+            guard let candidate else { return nil }
+            let category = BloodTestResult.standardizedLabParameters[group.standardKey]?.category ?? .other
+
+            return BloodTestItem(
+                name: group.standardTestName,
+                value: candidate.value,
+                unit: candidate.unit,
+                referenceRange: candidate.referenceRange,
+                isAbnormal: candidate.isAbnormal,
+                category: category,
+                notes: "Heuristic on-device extraction"
+            )
+        }
+
+        guard !selectedItems.isEmpty else { return nil }
+
+        var bloodTest = BloodTestResult(
+            testDate: extractTestDate(from: document.fileName) ?? document.importedAt,
+            laboratoryName: extractLaboratoryName(from: document.fileName),
+            orderingPhysician: nil,
+            results: selectedItems,
+            metadata: [
+                "source_document_id": document.id.uuidString,
+                "document_filename": document.fileName,
+                "processing_method": "on_device_heuristic_fallback",
+                "needs_review": "true",
+                "pending_review": "true",
+                "import_groups_count": String(importGroups.count)
+            ]
+        )
+
+        let pendingReview = PendingImportReview(
+            documentId: document.id,
+            documentName: document.fileName,
+            importGroups: importGroups,
+            bloodTestResult: bloodTest
+        )
+
+        self.pendingImportReview = pendingReview
+
+        // Ensure metadata survives any previous value
+        var metadata = bloodTest.metadata ?? [:]
+        metadata["needs_review"] = "true"
+        metadata["pending_review"] = "true"
+        bloodTest.metadata = metadata
+
+        return bloodTest
+    }
+
+    private func extractImportGroupsHeuristically(from text: String) -> [BloodTestImportGroup] {
+        // Captures lines like: "Glucose 95 mg/dL 70-100" or "TSH: 2.1"
+        let pattern = #"(?i)^\s*([A-Za-z][A-Za-z0-9\-\(\)/\s%]+?)\s*[:\-]?\s*([<>]?\d+(?:\.\d+)?)\s*([A-Za-z/%µμ²³\d\.\-\/]+)?\s*(?:\(?\s*(?:ref(?:erence)?\.?\s*range)?\s*[:\-]?\s*([<>]?\d+(?:\.\d+)?\s*-\s*[<>]?\d+(?:\.\d+)?)\s*\)?)?\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return []
+        }
+
+        var groupedCandidates: [String: [BloodTestImportCandidate]] = [:]
+        let lines = text.components(separatedBy: .newlines)
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 4 else { continue }
+
+            let nsRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+            guard let match = regex.firstMatch(in: trimmed, range: nsRange),
+                  match.numberOfRanges >= 3,
+                  let rawNameRange = Range(match.range(at: 1), in: trimmed),
+                  let valueRange = Range(match.range(at: 2), in: trimmed) else {
+                continue
+            }
+
+            let rawName = String(trimmed[rawNameRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(trimmed[valueRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let unit = match.range(at: 3).location != NSNotFound
+                ? Range(match.range(at: 3), in: trimmed).map { String(trimmed[$0]).trimmingCharacters(in: .whitespacesAndNewlines) }
+                : nil
+            let referenceRange = match.range(at: 4).location != NSNotFound
+                ? Range(match.range(at: 4), in: trimmed).map { String(trimmed[$0]).trimmingCharacters(in: .whitespacesAndNewlines) }
+                : nil
+
+            guard let standardKey = normalizeToStandardKeyHeuristically(rawName) else { continue }
+            let parameter = BloodTestResult.standardizedLabParameters[standardKey]
+
+            let candidate = BloodTestImportCandidate(
+                testName: parameter?.name ?? rawName,
+                value: value,
+                unit: unit ?? parameter?.unit,
+                referenceRange: referenceRange ?? parameter?.referenceRange,
+                isAbnormal: false,
+                originalTestName: rawName,
+                confidence: 0.72,
+                validationStatus: .valid,
+                reason: "Parsed from on-device text extraction"
+            )
+
+            groupedCandidates[standardKey, default: []].append(candidate)
+        }
+
+        return groupedCandidates.compactMap { key, candidates in
+            guard let parameter = BloodTestResult.standardizedLabParameters[key], !candidates.isEmpty else {
+                return nil
+            }
+
+            return BloodTestImportGroup(
+                standardTestName: parameter.name,
+                standardKey: key,
+                candidates: candidates
+            )
+        }.sorted { $0.standardTestName < $1.standardTestName }
+    }
+
+    private func normalizeToStandardKeyHeuristically(_ rawName: String) -> String? {
+        let normalizedRawName = rawName
+            .lowercased()
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "(", with: " ")
+            .replacingOccurrences(of: ")", with: " ")
+            .replacingOccurrences(of: "/", with: " ")
+
+        // Direct key or key-like match first
+        let compactRaw = normalizedRawName.replacingOccurrences(of: " ", with: "")
+        if BloodTestResult.standardizedLabParameters[normalizedRawName] != nil {
+            return normalizedRawName
+        }
+        if BloodTestResult.standardizedLabParameters[compactRaw] != nil {
+            return compactRaw
+        }
+
+        // Fallback: match by parameter name/description tokens
+        for (key, parameter) in BloodTestResult.standardizedLabParameters {
+            let parameterName = parameter.name.lowercased()
+            let parameterDescription = parameter.description?.lowercased() ?? ""
+
+            if normalizedRawName == parameterName || normalizedRawName == key {
+                return key
+            }
+            if parameterName.contains(normalizedRawName) || normalizedRawName.contains(parameterName) {
+                return key
+            }
+            if !parameterDescription.isEmpty &&
+                (parameterDescription.contains(normalizedRawName) || normalizedRawName.contains(parameterDescription)) {
+                return key
+            }
+        }
+
+        return nil
     }
 
     private func extractLaboratoryName(from filename: String) -> String? {
@@ -1194,6 +1361,12 @@ class DocumentProcessor: ObservableObject {
             let selectedModel = MLXModelInfo.selectedModel
             AppLog.shared.documents("Using MLX on-device extraction model: \(selectedModel.displayName)")
             aiClient = mlxClient
+
+        case .llamaCpp:
+            let llamaClient = settingsManager.getLlamaCppClient()
+            let selectedModel = LlamaCppModelInfo.selectedModel
+            AppLog.shared.documents("Using llama.cpp on-device extraction model: \(selectedModel.displayName)")
+            aiClient = llamaClient
         }
 
         // Log file type info
